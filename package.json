@@ -1,0 +1,13 @@
+{
+  "name": "tvojehnizdo-core",
+  "version": "1.0.0",
+  "description": "Základní orchestrátor agentů Tvoje Hnízdo (health, Notion/Stripe hooks)",
+  "main": "main.js",
+  "scripts": {
+    "start": "node main.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "node-fetch": "^3.3.2"
+  }
+}

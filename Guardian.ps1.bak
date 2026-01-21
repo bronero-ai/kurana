@@ -1,0 +1,3 @@
+﻿param()
+$ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+"$ts [] OK - stub run"

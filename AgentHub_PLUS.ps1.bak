@@ -1,0 +1,60 @@
+param([int]$Port=8788)
+$ErrorActionPreference='SilentlyContinue'
+
+. 'C:\TvojeHnizdo\AgentHub\AgentHub.ps1'  # načti jádro (definuje nástroje + listener helpers)  bez startu
+
+# Předefinuj pouze listener a rozšiř TOOLS + switch (8 nástrojů)
+Remove-Variable listener -ErrorAction SilentlyContinue
+Add-Type -AssemblyName System.Net.HttpListener
+
+# Načti moduly (pokud existují)
+if (Test-Path 'C:\TvojeHnizdo\AgentHub\Modules.ps1'){ . 'C:\TvojeHnizdo\AgentHub\Modules.ps1' }
+
+# Sestav TOOLS (4 core + 4 extra)
+$TOOLS = @{ tools = @(
+  @{ name='check_tokens';  parameters=@{type='object';properties=@{};required=@()} },
+  @{ name='backup_vault';  parameters=@{type='object';properties=@{};required=@()} },
+  @{ name='daily_report';  parameters=@{type='object';properties=@{};required=@()} },
+  @{ name='offer_calc';    parameters=@{type='object';properties=@{ m2=@{type='number'}; faze=@{type='string'} }; required=@('m2','faze')} },
+  @{ name='offer_docx';    parameters=@{type='object';properties=@{ m2=@{type='number'}; faze=@{type='string'}; client=@{type='string'} }; required=@('m2','faze')} },
+  @{ name='notion_brief';  parameters=@{type='object';properties=@{};required=@()} },
+  @{ name='embed_folder';  parameters=@{type='object';properties=@{ folder=@{type='string'} }; required=@('folder')} },
+  @{ name='rag_query';     parameters=@{type='object';properties=@{ q=@{type='string'}; topK=@{type='number'} }; required=@('q')} }
+) }
+
+function Write-Json { param($ctx,$obj,$code=200)
+  try{ $bytes=[Text.Encoding]::UTF8.GetBytes(($obj|ConvertTo-Json -Depth 8))
+       $ctx.Response.StatusCode=$code; $ctx.Response.ContentType='application/json'
+       $ctx.Response.OutputStream.Write($bytes,0,$bytes.Length); $ctx.Response.OutputStream.Close() }catch{}
+}
+function Read-Body { param($ctx)
+  $sr = New-Object IO.StreamReader($ctx.Request.InputStream,[Text.Encoding]::UTF8)
+  $b=$sr.ReadToEnd(); $sr.Close(); if($b){ ConvertFrom-Json -InputObject $b } else {  }
+}
+
+$listener = New-Object System.Net.HttpListener
+$prefix   = "http://127.0.0.1:$Port/"; $listener.Prefixes.Add($prefix); $listener.Start()
+Write-Host " AgentHub PLUS listening on $prefix" -ForegroundColor Green
+
+while($true){
+  $ctx=$listener.GetContext()
+  $path=$ctx.Request.Url.AbsolutePath.ToLower()
+  if($path -eq '/' -or $path -eq '/health'){ Write-Json $ctx @{ok=True;service='AgentHub_PLUS';port=$Port}; continue }
+  if($path -eq '/tools' -or $path -eq '/tools.json'){ Write-Json $ctx $TOOLS; continue }
+  if($path -eq '/invoke'){
+    $b=Read-Body $ctx; $n=$b.name; $a=$b.arguments; $r=
+    switch ($n){
+      'check_tokens' { $r = TH-CheckTokens }
+      'backup_vault' { $r = TH-BackupVault }
+      'daily_report' { $r = TH-DailyReport }
+      'offer_calc'   { $r = TH-Offer -m2 $a.m2 -faze $a.faze }
+      'offer_docx'   { $client = if($a.client){$a.client}else{'Klient'}; $r = TH-OfferDocx -m2 $a.m2 -faze $a.faze -client $client }
+      'notion_brief' { $r = TH-NotionBrief }
+      'embed_folder' { $r = TH-EmbedFolder -folder $a.folder }
+      'rag_query'    { $top = if($a.topK){[int]$a.topK}else{3}; $r = TH-RagQuery -q $a.q -topK $top }
+      default        { $r = @{ ok=False; error='Unknown tool' } }
+    }
+    Write-Json $ctx $r; continue
+  }
+  Write-Json $ctx @{ok=False;error='Unknown endpoint'} 404
+}

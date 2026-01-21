@@ -1,0 +1,767 @@
+param([int]$Port=8765)
+$ErrorActionPreference="SilentlyContinue"
+
+function Read-Body { param($ctx)
+  $sr = New-Object IO.StreamReader($ctx.Request.InputStream,[Text.Encoding]::UTF8)
+  $body = $sr.ReadToEnd(); $sr.Close(); if($body){ ConvertFrom-Json -InputObject $body } else { $null }
+}
+function Write-Json { param($ctx,$obj,$code=200)
+  $bytes = [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 6))
+  $ctx.Response.StatusCode=$code
+  $ctx.Response.ContentType="application/json"
+  $ctx.Response.OutputStream.Write($bytes,0,$bytes.Length)
+  $ctx.Response.OutputStream.Close()
+}
+function Log { param($msg) $ts=Get-Date -Format "yyyy-MM-dd HH:mm:ss"; "$ts $msg" | Out-File -FilePath (Join-Path "$env:AGENTHUB_LOG" "agenthub.log") -Append -Encoding UTF8 }
+
+# ==== Util funkce (bezpečné, whitelisted) ====
+function Get-EnvMap {
+  $envMap = @{}
+  $envMap.OPENAI_API_KEY = [Environment]::GetEnvironmentVariable("OPENAI_API_KEY","User")
+  if(Test-Path "$env:VAULT_ENV"){
+    Get-Content "$env:VAULT_ENV" | Where-Object {$_ -match '='} | ForEach-Object{
+      $k,$v = $_ -split '=',2; $envMap[$k.Trim()]= $v.Trim()
+    }
+  }
+  return $envMap
+}
+
+function TH-CheckTokens {
+  $vaultMain = "C:\TvojeHnizdo\Vault"
+  $vaultTokens = Join-Path $vaultMain "Tokens"
+  $found = @()
+  $missing = @()
+  $patterns = "OPENAI","NOTION","CLOUDFLARE","VERCEL","RAILWAY","TWILIO","STRIPE","API","TOKEN","KEY"
+
+  $paths = @($vaultMain, $vaultTokens) | Where-Object { Test-Path param([int]$Port=8765)
+$ErrorActionPreference="SilentlyContinue"
+
+function Read-Body { param($ctx)
+  $sr = New-Object IO.StreamReader($ctx.Request.InputStream,[Text.Encoding]::UTF8)
+  $body = $sr.ReadToEnd(); $sr.Close(); if($body){ ConvertFrom-Json -InputObject $body } else { $null }
+}
+function Write-Json { param($ctx,$obj,$code=200)
+  $bytes = [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 6))
+  $ctx.Response.StatusCode=$code
+  $ctx.Response.ContentType="application/json"
+  $ctx.Response.OutputStream.Write($bytes,0,$bytes.Length)
+  $ctx.Response.OutputStream.Close()
+}
+function Log { param($msg) $ts=Get-Date -Format "yyyy-MM-dd HH:mm:ss"; "$ts $msg" | Out-File -FilePath (Join-Path "$env:AGENTHUB_LOG" "agenthub.log") -Append -Encoding UTF8 }
+
+# ==== Util funkce (bezpečné, whitelisted) ====
+function Get-EnvMap {
+  $envMap = @{}
+  $envMap.OPENAI_API_KEY = [Environment]::GetEnvironmentVariable("OPENAI_API_KEY","User")
+  if(Test-Path "$env:VAULT_ENV"){
+    Get-Content "$env:VAULT_ENV" | Where-Object {$_ -match '='} | ForEach-Object{
+      $k,$v = $_ -split '=',2; $envMap[$k.Trim()]= $v.Trim()
+    }
+  }
+  return $envMap
+}
+
+function TH-CheckTokens {
+  $m = Get-EnvMap
+  $present = $m.Keys | Where-Object { $_ -match 'OPENAI|NOTION|CLOUDFLARE|VERCEL|RAILWAY|TWILIO|STRIPE' }
+  $missing = @('OPENAI_API_KEY','NOTION_TOKEN','CLOUDFLARE_API_TOKEN','VERCEL_TOKEN','RAILWAY_TOKEN','TWILIO_TOKEN','STRIPE_SECRET') | Where-Object { -not $m.ContainsKey($_) }
+  return @{ ok = $true; present = $present; missing = $missing }
+}
+
+function TH-BackupVault {
+  $vault = "$env:TNH_VAULT"; if(-not (Test-Path $vault)){ return @{ ok=$false; error="Vault nenalezen: $vault" } }
+  $zip = Join-Path "$env:TNH_OUT" ("VaultBackup_{0}.zip" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  if(Test-Path $zip){ Remove-Item $zip -Force }
+  [IO.Compression.ZipFile]::CreateFromDirectory($vault,$zip)
+  return @{ ok=$true; zip=$zip }
+}
+
+function TH-DailyReport {
+  $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+  $mem = Get-CimInstance Win32_OperatingSystem
+  $freeGB = [math]::Round(($mem.FreePhysicalMemory/1MB),2)
+  $totalGB= [math]::Round(($mem.TotalVisibleMemorySize/1MB),2)
+  $disks = Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='TotalGB';e={[math]::Round($_.Used/1GB + $_.Free/1GB,1)}}
+  $txt = @()
+  $txt += "# Denní report - $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+  $txt += "CPU load: {0:N0}%%" -f $cpu
+  $txt += "RAM: {0}/{1} GB volné" -f $freeGB,$totalGB
+  $txt += "Disks:"; $disks | ForEach-Object { $txt += (" - {0}: {1}/{2} GB volné" -f $_.Name,$_.FreeGB,$_.TotalGB) }
+  $path = Join-Path "$env:TNH_REP" ("Report_{0}.txt" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  $txt | Out-File -FilePath $path -Encoding UTF8
+  return @{ ok=$true; report=$path }
+}
+
+function TH-Offer { param($m2, $faze)  # faze: hruba|dokonceni|klic
+  $prices = @{ hruba=16800; dokonceni=23500; klic=30100 }
+  if(-not $prices.ContainsKey($faze)){ return @{ ok=$false; error="Neznámá fáze. Použij: hruba|dokonceni|klic" } }
+  $bezDPH = [math]::Round($m2 * $prices[$faze]/100)*100
+  $txt = "Nabídka - {0} m, fáze: {1}`r`nCena bez DPH: {2} Kč" -f $m2,$faze,$bezDPH
+  $file = Join-Path "$env:TNH_OUT" ("Nabidka_{0}_{1}_{2}.txt" -f $faze,$m2,(Get-Date -Format 'yyyyMMdd-HHmm'))
+  $txt | Out-File -FilePath $file -Encoding UTF8
+  return @{ ok=$true; file=$file; m2=$m2; faze=$faze; cena_bez_DPH=$bezDPH }
+}
+
+# ==== Tools manifest (OpenWebUI Externí nástroje" - jednoduchý JSON) ====
+$TOOLS = @{
+  tools = @(
+    @{ name="check_tokens";  description="Zkontroluj dostupné tokeny a chybějící hodnoty z Vaultu"; parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="backup_vault";  description="Zálohuj C:\TvojeHnizdo\Vault do ZIP";                   parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="daily_report";  description="Vytvoř denní systémový report (CPU, RAM, disky)";       parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="offer_calc";    description="Spočítej nabídku dle m2 a fáze (hruba|dokonceni|klic)"; parameters=@{ type="object"; properties=@{ m2=@{type="number"}; faze=@{type="string"} }; required=@("m2","faze") } }
+  )
+}
+
+# Env pro skripty
+[Environment]::SetEnvironmentVariable("TNH_ROOT","$env:TNH_ROOT","User") | Out-Null
+$listener = New-Object System.Net.HttpListener
+$prefix = "http://127.0.0.1:$Port/"
+$listener.Prefixes.Add($prefix)
+$env:AGENTHUB_LOG = $env:TNH_LOG
+
+$listener.Start()
+Write-Host " AgentHub listening on http://127.0.0.1:$Port/" -ForegroundColor Green
+Log "AgentHub listening on $prefix"
+
+while ($listener.IsListening) {
+  try {
+    $ctx = $listener.GetContext()
+    $path = $ctx.Request.Url.AbsolutePath.ToLower()
+    if ($path -eq "/" -or $path -eq "/health") {
+      Write-Json $ctx @{ ok = $true; service="AgentHub"; port=$Port }
+      continue
+    }
+    if ($path -eq "/tools" -or $path -eq "/tools.json") {
+      Write-Json $ctx $TOOLS
+      continue
+    }
+    if ($path -eq "/invoke") {
+      $body = Read-Body $ctx
+      $name = $body.name
+      $args = $body.arguments
+
+      switch ($name) {
+        "check_tokens" { $res = TH-CheckTokens }
+        "backup_vault" { $res = TH-BackupVault }
+        "daily_report" { $res = TH-DailyReport }
+        "offer_calc"   { $res = TH-Offer -m2 $args.m2 -faze $args.faze }
+        default        { $res = @{ ok=$false; error="Unknown tool: $name" } }
+      }
+      Write-Json $ctx $res
+      continue
+    }
+    Write-Json $ctx @{ ok=$false; error="Unknown endpoint" } 404
+  } catch {
+    try { Write-Json $ctx @{ ok=$false; error="$($_.Exception.Message)" } 500 } catch {}
+    Log "ERR: $($_.Exception.Message)"
+  }
+}
+ }
+  foreach ($path in $paths) {
+    Get-ChildItem -Path $path -Recurse -Include *.env,*.json,*.txt,*.key -ErrorAction SilentlyContinue | ForEach-Object {
+      $lines = Get-Content param([int]$Port=8765)
+$ErrorActionPreference="SilentlyContinue"
+
+function Read-Body { param($ctx)
+  $sr = New-Object IO.StreamReader($ctx.Request.InputStream,[Text.Encoding]::UTF8)
+  $body = $sr.ReadToEnd(); $sr.Close(); if($body){ ConvertFrom-Json -InputObject $body } else { $null }
+}
+function Write-Json { param($ctx,$obj,$code=200)
+  $bytes = [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 6))
+  $ctx.Response.StatusCode=$code
+  $ctx.Response.ContentType="application/json"
+  $ctx.Response.OutputStream.Write($bytes,0,$bytes.Length)
+  $ctx.Response.OutputStream.Close()
+}
+function Log { param($msg) $ts=Get-Date -Format "yyyy-MM-dd HH:mm:ss"; "$ts $msg" | Out-File -FilePath (Join-Path "$env:AGENTHUB_LOG" "agenthub.log") -Append -Encoding UTF8 }
+
+# ==== Util funkce (bezpečné, whitelisted) ====
+function Get-EnvMap {
+  $envMap = @{}
+  $envMap.OPENAI_API_KEY = [Environment]::GetEnvironmentVariable("OPENAI_API_KEY","User")
+  if(Test-Path "$env:VAULT_ENV"){
+    Get-Content "$env:VAULT_ENV" | Where-Object {$_ -match '='} | ForEach-Object{
+      $k,$v = $_ -split '=',2; $envMap[$k.Trim()]= $v.Trim()
+    }
+  }
+  return $envMap
+}
+
+function TH-CheckTokens {
+  $m = Get-EnvMap
+  $present = $m.Keys | Where-Object { $_ -match 'OPENAI|NOTION|CLOUDFLARE|VERCEL|RAILWAY|TWILIO|STRIPE' }
+  $missing = @('OPENAI_API_KEY','NOTION_TOKEN','CLOUDFLARE_API_TOKEN','VERCEL_TOKEN','RAILWAY_TOKEN','TWILIO_TOKEN','STRIPE_SECRET') | Where-Object { -not $m.ContainsKey($_) }
+  return @{ ok = $true; present = $present; missing = $missing }
+}
+
+function TH-BackupVault {
+  $vault = "$env:TNH_VAULT"; if(-not (Test-Path $vault)){ return @{ ok=$false; error="Vault nenalezen: $vault" } }
+  $zip = Join-Path "$env:TNH_OUT" ("VaultBackup_{0}.zip" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  if(Test-Path $zip){ Remove-Item $zip -Force }
+  [IO.Compression.ZipFile]::CreateFromDirectory($vault,$zip)
+  return @{ ok=$true; zip=$zip }
+}
+
+function TH-DailyReport {
+  $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+  $mem = Get-CimInstance Win32_OperatingSystem
+  $freeGB = [math]::Round(($mem.FreePhysicalMemory/1MB),2)
+  $totalGB= [math]::Round(($mem.TotalVisibleMemorySize/1MB),2)
+  $disks = Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='TotalGB';e={[math]::Round($_.Used/1GB + $_.Free/1GB,1)}}
+  $txt = @()
+  $txt += "# Denní report - $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+  $txt += "CPU load: {0:N0}%%" -f $cpu
+  $txt += "RAM: {0}/{1} GB volné" -f $freeGB,$totalGB
+  $txt += "Disks:"; $disks | ForEach-Object { $txt += (" - {0}: {1}/{2} GB volné" -f $_.Name,$_.FreeGB,$_.TotalGB) }
+  $path = Join-Path "$env:TNH_REP" ("Report_{0}.txt" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  $txt | Out-File -FilePath $path -Encoding UTF8
+  return @{ ok=$true; report=$path }
+}
+
+function TH-Offer { param($m2, $faze)  # faze: hruba|dokonceni|klic
+  $prices = @{ hruba=16800; dokonceni=23500; klic=30100 }
+  if(-not $prices.ContainsKey($faze)){ return @{ ok=$false; error="Neznámá fáze. Použij: hruba|dokonceni|klic" } }
+  $bezDPH = [math]::Round($m2 * $prices[$faze]/100)*100
+  $txt = "Nabídka - {0} m, fáze: {1}`r`nCena bez DPH: {2} Kč" -f $m2,$faze,$bezDPH
+  $file = Join-Path "$env:TNH_OUT" ("Nabidka_{0}_{1}_{2}.txt" -f $faze,$m2,(Get-Date -Format 'yyyyMMdd-HHmm'))
+  $txt | Out-File -FilePath $file -Encoding UTF8
+  return @{ ok=$true; file=$file; m2=$m2; faze=$faze; cena_bez_DPH=$bezDPH }
+}
+
+# ==== Tools manifest (OpenWebUI Externí nástroje" - jednoduchý JSON) ====
+$TOOLS = @{
+  tools = @(
+    @{ name="check_tokens";  description="Zkontroluj dostupné tokeny a chybějící hodnoty z Vaultu"; parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="backup_vault";  description="Zálohuj C:\TvojeHnizdo\Vault do ZIP";                   parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="daily_report";  description="Vytvoř denní systémový report (CPU, RAM, disky)";       parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="offer_calc";    description="Spočítej nabídku dle m2 a fáze (hruba|dokonceni|klic)"; parameters=@{ type="object"; properties=@{ m2=@{type="number"}; faze=@{type="string"} }; required=@("m2","faze") } }
+  )
+}
+
+# Env pro skripty
+[Environment]::SetEnvironmentVariable("TNH_ROOT","$env:TNH_ROOT","User") | Out-Null
+$listener = New-Object System.Net.HttpListener
+$prefix = "http://127.0.0.1:$Port/"
+$listener.Prefixes.Add($prefix)
+$env:AGENTHUB_LOG = $env:TNH_LOG
+
+$listener.Start()
+Write-Host " AgentHub listening on http://127.0.0.1:$Port/" -ForegroundColor Green
+Log "AgentHub listening on $prefix"
+
+while ($listener.IsListening) {
+  try {
+    $ctx = $listener.GetContext()
+    $path = $ctx.Request.Url.AbsolutePath.ToLower()
+    if ($path -eq "/" -or $path -eq "/health") {
+      Write-Json $ctx @{ ok = $true; service="AgentHub"; port=$Port }
+      continue
+    }
+    if ($path -eq "/tools" -or $path -eq "/tools.json") {
+      Write-Json $ctx $TOOLS
+      continue
+    }
+    if ($path -eq "/invoke") {
+      $body = Read-Body $ctx
+      $name = $body.name
+      $args = $body.arguments
+
+      switch ($name) {
+        "check_tokens" { $res = TH-CheckTokens }
+        "backup_vault" { $res = TH-BackupVault }
+        "daily_report" { $res = TH-DailyReport }
+        "offer_calc"   { $res = TH-Offer -m2 $args.m2 -faze $args.faze }
+        default        { $res = @{ ok=$false; error="Unknown tool: $name" } }
+      }
+      Write-Json $ctx $res
+      continue
+    }
+    Write-Json $ctx @{ ok=$false; error="Unknown endpoint" } 404
+  } catch {
+    try { Write-Json $ctx @{ ok=$false; error="$($_.Exception.Message)" } 500 } catch {}
+    Log "ERR: $($_.Exception.Message)"
+  }
+}
+.FullName -ErrorAction SilentlyContinue
+      foreach ($line in $lines) {
+        foreach ($p in $patterns) {
+          if ($line -match $p) { $found += @{ file=param([int]$Port=8765)
+$ErrorActionPreference="SilentlyContinue"
+
+function Read-Body { param($ctx)
+  $sr = New-Object IO.StreamReader($ctx.Request.InputStream,[Text.Encoding]::UTF8)
+  $body = $sr.ReadToEnd(); $sr.Close(); if($body){ ConvertFrom-Json -InputObject $body } else { $null }
+}
+function Write-Json { param($ctx,$obj,$code=200)
+  $bytes = [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 6))
+  $ctx.Response.StatusCode=$code
+  $ctx.Response.ContentType="application/json"
+  $ctx.Response.OutputStream.Write($bytes,0,$bytes.Length)
+  $ctx.Response.OutputStream.Close()
+}
+function Log { param($msg) $ts=Get-Date -Format "yyyy-MM-dd HH:mm:ss"; "$ts $msg" | Out-File -FilePath (Join-Path "$env:AGENTHUB_LOG" "agenthub.log") -Append -Encoding UTF8 }
+
+# ==== Util funkce (bezpečné, whitelisted) ====
+function Get-EnvMap {
+  $envMap = @{}
+  $envMap.OPENAI_API_KEY = [Environment]::GetEnvironmentVariable("OPENAI_API_KEY","User")
+  if(Test-Path "$env:VAULT_ENV"){
+    Get-Content "$env:VAULT_ENV" | Where-Object {$_ -match '='} | ForEach-Object{
+      $k,$v = $_ -split '=',2; $envMap[$k.Trim()]= $v.Trim()
+    }
+  }
+  return $envMap
+}
+
+function TH-CheckTokens {
+  $m = Get-EnvMap
+  $present = $m.Keys | Where-Object { $_ -match 'OPENAI|NOTION|CLOUDFLARE|VERCEL|RAILWAY|TWILIO|STRIPE' }
+  $missing = @('OPENAI_API_KEY','NOTION_TOKEN','CLOUDFLARE_API_TOKEN','VERCEL_TOKEN','RAILWAY_TOKEN','TWILIO_TOKEN','STRIPE_SECRET') | Where-Object { -not $m.ContainsKey($_) }
+  return @{ ok = $true; present = $present; missing = $missing }
+}
+
+function TH-BackupVault {
+  $vault = "$env:TNH_VAULT"; if(-not (Test-Path $vault)){ return @{ ok=$false; error="Vault nenalezen: $vault" } }
+  $zip = Join-Path "$env:TNH_OUT" ("VaultBackup_{0}.zip" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  if(Test-Path $zip){ Remove-Item $zip -Force }
+  [IO.Compression.ZipFile]::CreateFromDirectory($vault,$zip)
+  return @{ ok=$true; zip=$zip }
+}
+
+function TH-DailyReport {
+  $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+  $mem = Get-CimInstance Win32_OperatingSystem
+  $freeGB = [math]::Round(($mem.FreePhysicalMemory/1MB),2)
+  $totalGB= [math]::Round(($mem.TotalVisibleMemorySize/1MB),2)
+  $disks = Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='TotalGB';e={[math]::Round($_.Used/1GB + $_.Free/1GB,1)}}
+  $txt = @()
+  $txt += "# Denní report - $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+  $txt += "CPU load: {0:N0}%%" -f $cpu
+  $txt += "RAM: {0}/{1} GB volné" -f $freeGB,$totalGB
+  $txt += "Disks:"; $disks | ForEach-Object { $txt += (" - {0}: {1}/{2} GB volné" -f $_.Name,$_.FreeGB,$_.TotalGB) }
+  $path = Join-Path "$env:TNH_REP" ("Report_{0}.txt" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  $txt | Out-File -FilePath $path -Encoding UTF8
+  return @{ ok=$true; report=$path }
+}
+
+function TH-Offer { param($m2, $faze)  # faze: hruba|dokonceni|klic
+  $prices = @{ hruba=16800; dokonceni=23500; klic=30100 }
+  if(-not $prices.ContainsKey($faze)){ return @{ ok=$false; error="Neznámá fáze. Použij: hruba|dokonceni|klic" } }
+  $bezDPH = [math]::Round($m2 * $prices[$faze]/100)*100
+  $txt = "Nabídka - {0} m, fáze: {1}`r`nCena bez DPH: {2} Kč" -f $m2,$faze,$bezDPH
+  $file = Join-Path "$env:TNH_OUT" ("Nabidka_{0}_{1}_{2}.txt" -f $faze,$m2,(Get-Date -Format 'yyyyMMdd-HHmm'))
+  $txt | Out-File -FilePath $file -Encoding UTF8
+  return @{ ok=$true; file=$file; m2=$m2; faze=$faze; cena_bez_DPH=$bezDPH }
+}
+
+# ==== Tools manifest (OpenWebUI Externí nástroje" - jednoduchý JSON) ====
+$TOOLS = @{
+  tools = @(
+    @{ name="check_tokens";  description="Zkontroluj dostupné tokeny a chybějící hodnoty z Vaultu"; parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="backup_vault";  description="Zálohuj C:\TvojeHnizdo\Vault do ZIP";                   parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="daily_report";  description="Vytvoř denní systémový report (CPU, RAM, disky)";       parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="offer_calc";    description="Spočítej nabídku dle m2 a fáze (hruba|dokonceni|klic)"; parameters=@{ type="object"; properties=@{ m2=@{type="number"}; faze=@{type="string"} }; required=@("m2","faze") } }
+  )
+}
+
+# Env pro skripty
+[Environment]::SetEnvironmentVariable("TNH_ROOT","$env:TNH_ROOT","User") | Out-Null
+$listener = New-Object System.Net.HttpListener
+$prefix = "http://127.0.0.1:$Port/"
+$listener.Prefixes.Add($prefix)
+$env:AGENTHUB_LOG = $env:TNH_LOG
+
+$listener.Start()
+Write-Host " AgentHub listening on http://127.0.0.1:$Port/" -ForegroundColor Green
+Log "AgentHub listening on $prefix"
+
+while ($listener.IsListening) {
+  try {
+    $ctx = $listener.GetContext()
+    $path = $ctx.Request.Url.AbsolutePath.ToLower()
+    if ($path -eq "/" -or $path -eq "/health") {
+      Write-Json $ctx @{ ok = $true; service="AgentHub"; port=$Port }
+      continue
+    }
+    if ($path -eq "/tools" -or $path -eq "/tools.json") {
+      Write-Json $ctx $TOOLS
+      continue
+    }
+    if ($path -eq "/invoke") {
+      $body = Read-Body $ctx
+      $name = $body.name
+      $args = $body.arguments
+
+      switch ($name) {
+        "check_tokens" { $res = TH-CheckTokens }
+        "backup_vault" { $res = TH-BackupVault }
+        "daily_report" { $res = TH-DailyReport }
+        "offer_calc"   { $res = TH-Offer -m2 $args.m2 -faze $args.faze }
+        default        { $res = @{ ok=$false; error="Unknown tool: $name" } }
+      }
+      Write-Json $ctx $res
+      continue
+    }
+    Write-Json $ctx @{ ok=$false; error="Unknown endpoint" } 404
+  } catch {
+    try { Write-Json $ctx @{ ok=$false; error="$($_.Exception.Message)" } 500 } catch {}
+    Log "ERR: $($_.Exception.Message)"
+  }
+}
+.FullName; match=$line.Trim() } }
+        }
+      }
+    }
+  }
+
+  $foundCount = $found.Count
+  if ($foundCount -eq 0) {
+    return @{ ok=$false; message=" Nebyly nalezeny žádné tokeny ve Vaultu nebo Tokens." }
+  } else {
+    $outFile = "C:\TvojeHnizdo\AgentHub\logs\tokenscan_{0}.txt" -f (Get-Date -Format 'yyyyMMdd-HHmm')
+    $found | ForEach-Object { "{0} => {1}" -f param([int]$Port=8765)
+$ErrorActionPreference="SilentlyContinue"
+
+function Read-Body { param($ctx)
+  $sr = New-Object IO.StreamReader($ctx.Request.InputStream,[Text.Encoding]::UTF8)
+  $body = $sr.ReadToEnd(); $sr.Close(); if($body){ ConvertFrom-Json -InputObject $body } else { $null }
+}
+function Write-Json { param($ctx,$obj,$code=200)
+  $bytes = [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 6))
+  $ctx.Response.StatusCode=$code
+  $ctx.Response.ContentType="application/json"
+  $ctx.Response.OutputStream.Write($bytes,0,$bytes.Length)
+  $ctx.Response.OutputStream.Close()
+}
+function Log { param($msg) $ts=Get-Date -Format "yyyy-MM-dd HH:mm:ss"; "$ts $msg" | Out-File -FilePath (Join-Path "$env:AGENTHUB_LOG" "agenthub.log") -Append -Encoding UTF8 }
+
+# ==== Util funkce (bezpečné, whitelisted) ====
+function Get-EnvMap {
+  $envMap = @{}
+  $envMap.OPENAI_API_KEY = [Environment]::GetEnvironmentVariable("OPENAI_API_KEY","User")
+  if(Test-Path "$env:VAULT_ENV"){
+    Get-Content "$env:VAULT_ENV" | Where-Object {$_ -match '='} | ForEach-Object{
+      $k,$v = $_ -split '=',2; $envMap[$k.Trim()]= $v.Trim()
+    }
+  }
+  return $envMap
+}
+
+function TH-CheckTokens {
+  $m = Get-EnvMap
+  $present = $m.Keys | Where-Object { $_ -match 'OPENAI|NOTION|CLOUDFLARE|VERCEL|RAILWAY|TWILIO|STRIPE' }
+  $missing = @('OPENAI_API_KEY','NOTION_TOKEN','CLOUDFLARE_API_TOKEN','VERCEL_TOKEN','RAILWAY_TOKEN','TWILIO_TOKEN','STRIPE_SECRET') | Where-Object { -not $m.ContainsKey($_) }
+  return @{ ok = $true; present = $present; missing = $missing }
+}
+
+function TH-BackupVault {
+  $vault = "$env:TNH_VAULT"; if(-not (Test-Path $vault)){ return @{ ok=$false; error="Vault nenalezen: $vault" } }
+  $zip = Join-Path "$env:TNH_OUT" ("VaultBackup_{0}.zip" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  if(Test-Path $zip){ Remove-Item $zip -Force }
+  [IO.Compression.ZipFile]::CreateFromDirectory($vault,$zip)
+  return @{ ok=$true; zip=$zip }
+}
+
+function TH-DailyReport {
+  $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+  $mem = Get-CimInstance Win32_OperatingSystem
+  $freeGB = [math]::Round(($mem.FreePhysicalMemory/1MB),2)
+  $totalGB= [math]::Round(($mem.TotalVisibleMemorySize/1MB),2)
+  $disks = Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='TotalGB';e={[math]::Round($_.Used/1GB + $_.Free/1GB,1)}}
+  $txt = @()
+  $txt += "# Denní report - $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+  $txt += "CPU load: {0:N0}%%" -f $cpu
+  $txt += "RAM: {0}/{1} GB volné" -f $freeGB,$totalGB
+  $txt += "Disks:"; $disks | ForEach-Object { $txt += (" - {0}: {1}/{2} GB volné" -f $_.Name,$_.FreeGB,$_.TotalGB) }
+  $path = Join-Path "$env:TNH_REP" ("Report_{0}.txt" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  $txt | Out-File -FilePath $path -Encoding UTF8
+  return @{ ok=$true; report=$path }
+}
+
+function TH-Offer { param($m2, $faze)  # faze: hruba|dokonceni|klic
+  $prices = @{ hruba=16800; dokonceni=23500; klic=30100 }
+  if(-not $prices.ContainsKey($faze)){ return @{ ok=$false; error="Neznámá fáze. Použij: hruba|dokonceni|klic" } }
+  $bezDPH = [math]::Round($m2 * $prices[$faze]/100)*100
+  $txt = "Nabídka - {0} m, fáze: {1}`r`nCena bez DPH: {2} Kč" -f $m2,$faze,$bezDPH
+  $file = Join-Path "$env:TNH_OUT" ("Nabidka_{0}_{1}_{2}.txt" -f $faze,$m2,(Get-Date -Format 'yyyyMMdd-HHmm'))
+  $txt | Out-File -FilePath $file -Encoding UTF8
+  return @{ ok=$true; file=$file; m2=$m2; faze=$faze; cena_bez_DPH=$bezDPH }
+}
+
+# ==== Tools manifest (OpenWebUI Externí nástroje" - jednoduchý JSON) ====
+$TOOLS = @{
+  tools = @(
+    @{ name="check_tokens";  description="Zkontroluj dostupné tokeny a chybějící hodnoty z Vaultu"; parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="backup_vault";  description="Zálohuj C:\TvojeHnizdo\Vault do ZIP";                   parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="daily_report";  description="Vytvoř denní systémový report (CPU, RAM, disky)";       parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="offer_calc";    description="Spočítej nabídku dle m2 a fáze (hruba|dokonceni|klic)"; parameters=@{ type="object"; properties=@{ m2=@{type="number"}; faze=@{type="string"} }; required=@("m2","faze") } }
+  )
+}
+
+# Env pro skripty
+[Environment]::SetEnvironmentVariable("TNH_ROOT","$env:TNH_ROOT","User") | Out-Null
+$listener = New-Object System.Net.HttpListener
+$prefix = "http://127.0.0.1:$Port/"
+$listener.Prefixes.Add($prefix)
+$env:AGENTHUB_LOG = $env:TNH_LOG
+
+$listener.Start()
+Write-Host " AgentHub listening on http://127.0.0.1:$Port/" -ForegroundColor Green
+Log "AgentHub listening on $prefix"
+
+while ($listener.IsListening) {
+  try {
+    $ctx = $listener.GetContext()
+    $path = $ctx.Request.Url.AbsolutePath.ToLower()
+    if ($path -eq "/" -or $path -eq "/health") {
+      Write-Json $ctx @{ ok = $true; service="AgentHub"; port=$Port }
+      continue
+    }
+    if ($path -eq "/tools" -or $path -eq "/tools.json") {
+      Write-Json $ctx $TOOLS
+      continue
+    }
+    if ($path -eq "/invoke") {
+      $body = Read-Body $ctx
+      $name = $body.name
+      $args = $body.arguments
+
+      switch ($name) {
+        "check_tokens" { $res = TH-CheckTokens }
+        "backup_vault" { $res = TH-BackupVault }
+        "daily_report" { $res = TH-DailyReport }
+        "offer_calc"   { $res = TH-Offer -m2 $args.m2 -faze $args.faze }
+        default        { $res = @{ ok=$false; error="Unknown tool: $name" } }
+      }
+      Write-Json $ctx $res
+      continue
+    }
+    Write-Json $ctx @{ ok=$false; error="Unknown endpoint" } 404
+  } catch {
+    try { Write-Json $ctx @{ ok=$false; error="$($_.Exception.Message)" } 500 } catch {}
+    Log "ERR: $($_.Exception.Message)"
+  }
+}
+.file,param([int]$Port=8765)
+$ErrorActionPreference="SilentlyContinue"
+
+function Read-Body { param($ctx)
+  $sr = New-Object IO.StreamReader($ctx.Request.InputStream,[Text.Encoding]::UTF8)
+  $body = $sr.ReadToEnd(); $sr.Close(); if($body){ ConvertFrom-Json -InputObject $body } else { $null }
+}
+function Write-Json { param($ctx,$obj,$code=200)
+  $bytes = [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 6))
+  $ctx.Response.StatusCode=$code
+  $ctx.Response.ContentType="application/json"
+  $ctx.Response.OutputStream.Write($bytes,0,$bytes.Length)
+  $ctx.Response.OutputStream.Close()
+}
+function Log { param($msg) $ts=Get-Date -Format "yyyy-MM-dd HH:mm:ss"; "$ts $msg" | Out-File -FilePath (Join-Path "$env:AGENTHUB_LOG" "agenthub.log") -Append -Encoding UTF8 }
+
+# ==== Util funkce (bezpečné, whitelisted) ====
+function Get-EnvMap {
+  $envMap = @{}
+  $envMap.OPENAI_API_KEY = [Environment]::GetEnvironmentVariable("OPENAI_API_KEY","User")
+  if(Test-Path "$env:VAULT_ENV"){
+    Get-Content "$env:VAULT_ENV" | Where-Object {$_ -match '='} | ForEach-Object{
+      $k,$v = $_ -split '=',2; $envMap[$k.Trim()]= $v.Trim()
+    }
+  }
+  return $envMap
+}
+
+function TH-CheckTokens {
+  $m = Get-EnvMap
+  $present = $m.Keys | Where-Object { $_ -match 'OPENAI|NOTION|CLOUDFLARE|VERCEL|RAILWAY|TWILIO|STRIPE' }
+  $missing = @('OPENAI_API_KEY','NOTION_TOKEN','CLOUDFLARE_API_TOKEN','VERCEL_TOKEN','RAILWAY_TOKEN','TWILIO_TOKEN','STRIPE_SECRET') | Where-Object { -not $m.ContainsKey($_) }
+  return @{ ok = $true; present = $present; missing = $missing }
+}
+
+function TH-BackupVault {
+  $vault = "$env:TNH_VAULT"; if(-not (Test-Path $vault)){ return @{ ok=$false; error="Vault nenalezen: $vault" } }
+  $zip = Join-Path "$env:TNH_OUT" ("VaultBackup_{0}.zip" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  if(Test-Path $zip){ Remove-Item $zip -Force }
+  [IO.Compression.ZipFile]::CreateFromDirectory($vault,$zip)
+  return @{ ok=$true; zip=$zip }
+}
+
+function TH-DailyReport {
+  $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+  $mem = Get-CimInstance Win32_OperatingSystem
+  $freeGB = [math]::Round(($mem.FreePhysicalMemory/1MB),2)
+  $totalGB= [math]::Round(($mem.TotalVisibleMemorySize/1MB),2)
+  $disks = Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='TotalGB';e={[math]::Round($_.Used/1GB + $_.Free/1GB,1)}}
+  $txt = @()
+  $txt += "# Denní report - $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+  $txt += "CPU load: {0:N0}%%" -f $cpu
+  $txt += "RAM: {0}/{1} GB volné" -f $freeGB,$totalGB
+  $txt += "Disks:"; $disks | ForEach-Object { $txt += (" - {0}: {1}/{2} GB volné" -f $_.Name,$_.FreeGB,$_.TotalGB) }
+  $path = Join-Path "$env:TNH_REP" ("Report_{0}.txt" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  $txt | Out-File -FilePath $path -Encoding UTF8
+  return @{ ok=$true; report=$path }
+}
+
+function TH-Offer { param($m2, $faze)  # faze: hruba|dokonceni|klic
+  $prices = @{ hruba=16800; dokonceni=23500; klic=30100 }
+  if(-not $prices.ContainsKey($faze)){ return @{ ok=$false; error="Neznámá fáze. Použij: hruba|dokonceni|klic" } }
+  $bezDPH = [math]::Round($m2 * $prices[$faze]/100)*100
+  $txt = "Nabídka - {0} m, fáze: {1}`r`nCena bez DPH: {2} Kč" -f $m2,$faze,$bezDPH
+  $file = Join-Path "$env:TNH_OUT" ("Nabidka_{0}_{1}_{2}.txt" -f $faze,$m2,(Get-Date -Format 'yyyyMMdd-HHmm'))
+  $txt | Out-File -FilePath $file -Encoding UTF8
+  return @{ ok=$true; file=$file; m2=$m2; faze=$faze; cena_bez_DPH=$bezDPH }
+}
+
+# ==== Tools manifest (OpenWebUI Externí nástroje" - jednoduchý JSON) ====
+$TOOLS = @{
+  tools = @(
+    @{ name="check_tokens";  description="Zkontroluj dostupné tokeny a chybějící hodnoty z Vaultu"; parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="backup_vault";  description="Zálohuj C:\TvojeHnizdo\Vault do ZIP";                   parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="daily_report";  description="Vytvoř denní systémový report (CPU, RAM, disky)";       parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="offer_calc";    description="Spočítej nabídku dle m2 a fáze (hruba|dokonceni|klic)"; parameters=@{ type="object"; properties=@{ m2=@{type="number"}; faze=@{type="string"} }; required=@("m2","faze") } }
+  )
+}
+
+# Env pro skripty
+[Environment]::SetEnvironmentVariable("TNH_ROOT","$env:TNH_ROOT","User") | Out-Null
+$listener = New-Object System.Net.HttpListener
+$prefix = "http://127.0.0.1:$Port/"
+$listener.Prefixes.Add($prefix)
+$env:AGENTHUB_LOG = $env:TNH_LOG
+
+$listener.Start()
+Write-Host " AgentHub listening on http://127.0.0.1:$Port/" -ForegroundColor Green
+Log "AgentHub listening on $prefix"
+
+while ($listener.IsListening) {
+  try {
+    $ctx = $listener.GetContext()
+    $path = $ctx.Request.Url.AbsolutePath.ToLower()
+    if ($path -eq "/" -or $path -eq "/health") {
+      Write-Json $ctx @{ ok = $true; service="AgentHub"; port=$Port }
+      continue
+    }
+    if ($path -eq "/tools" -or $path -eq "/tools.json") {
+      Write-Json $ctx $TOOLS
+      continue
+    }
+    if ($path -eq "/invoke") {
+      $body = Read-Body $ctx
+      $name = $body.name
+      $args = $body.arguments
+
+      switch ($name) {
+        "check_tokens" { $res = TH-CheckTokens }
+        "backup_vault" { $res = TH-BackupVault }
+        "daily_report" { $res = TH-DailyReport }
+        "offer_calc"   { $res = TH-Offer -m2 $args.m2 -faze $args.faze }
+        default        { $res = @{ ok=$false; error="Unknown tool: $name" } }
+      }
+      Write-Json $ctx $res
+      continue
+    }
+    Write-Json $ctx @{ ok=$false; error="Unknown endpoint" } 404
+  } catch {
+    try { Write-Json $ctx @{ ok=$false; error="$($_.Exception.Message)" } 500 } catch {}
+    Log "ERR: $($_.Exception.Message)"
+  }
+}
+.match } | Out-File -FilePath $outFile -Encoding UTF8
+    return @{ ok=$true; count=$foundCount; log=$outFile; message=" Nalezeno $foundCount možných klíčů. Log: $outFile" }
+  }
+}
+
+function TH-BackupVault {
+  $vault = "$env:TNH_VAULT"; if(-not (Test-Path $vault)){ return @{ ok=$false; error="Vault nenalezen: $vault" } }
+  $zip = Join-Path "$env:TNH_OUT" ("VaultBackup_{0}.zip" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  if(Test-Path $zip){ Remove-Item $zip -Force }
+  [IO.Compression.ZipFile]::CreateFromDirectory($vault,$zip)
+  return @{ ok=$true; zip=$zip }
+}
+
+function TH-DailyReport {
+  $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+  $mem = Get-CimInstance Win32_OperatingSystem
+  $freeGB = [math]::Round(($mem.FreePhysicalMemory/1MB),2)
+  $totalGB= [math]::Round(($mem.TotalVisibleMemorySize/1MB),2)
+  $disks = Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='TotalGB';e={[math]::Round($_.Used/1GB + $_.Free/1GB,1)}}
+  $txt = @()
+  $txt += "# Denní report - $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+  $txt += "CPU load: {0:N0}%%" -f $cpu
+  $txt += "RAM: {0}/{1} GB volné" -f $freeGB,$totalGB
+  $txt += "Disks:"; $disks | ForEach-Object { $txt += (" - {0}: {1}/{2} GB volné" -f $_.Name,$_.FreeGB,$_.TotalGB) }
+  $path = Join-Path "$env:TNH_REP" ("Report_{0}.txt" -f (Get-Date -Format "yyyyMMdd-HHmm"))
+  $txt | Out-File -FilePath $path -Encoding UTF8
+  return @{ ok=$true; report=$path }
+}
+
+function TH-Offer { param($m2, $faze)  # faze: hruba|dokonceni|klic
+  $prices = @{ hruba=16800; dokonceni=23500; klic=30100 }
+  if(-not $prices.ContainsKey($faze)){ return @{ ok=$false; error="Neznámá fáze. Použij: hruba|dokonceni|klic" } }
+  $bezDPH = [math]::Round($m2 * $prices[$faze]/100)*100
+  $txt = "Nabídka - {0} m, fáze: {1}`r`nCena bez DPH: {2} Kč" -f $m2,$faze,$bezDPH
+  $file = Join-Path "$env:TNH_OUT" ("Nabidka_{0}_{1}_{2}.txt" -f $faze,$m2,(Get-Date -Format 'yyyyMMdd-HHmm'))
+  $txt | Out-File -FilePath $file -Encoding UTF8
+  return @{ ok=$true; file=$file; m2=$m2; faze=$faze; cena_bez_DPH=$bezDPH }
+}
+
+# ==== Tools manifest (OpenWebUI Externí nástroje" - jednoduchý JSON) ====
+$TOOLS = @{
+  tools = @(
+    @{ name="check_tokens";  description="Zkontroluj dostupné tokeny a chybějící hodnoty z Vaultu"; parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="backup_vault";  description="Zálohuj C:\TvojeHnizdo\Vault do ZIP";                   parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="daily_report";  description="Vytvoř denní systémový report (CPU, RAM, disky)";       parameters=@{ type="object"; properties=@{}; required=@() } },
+    @{ name="offer_calc";    description="Spočítej nabídku dle m2 a fáze (hruba|dokonceni|klic)"; parameters=@{ type="object"; properties=@{ m2=@{type="number"}; faze=@{type="string"} }; required=@("m2","faze") } }
+  )
+}
+
+# Env pro skripty
+[Environment]::SetEnvironmentVariable("TNH_ROOT","$env:TNH_ROOT","User") | Out-Null
+$listener = New-Object System.Net.HttpListener
+$prefix = "http://127.0.0.1:$Port/"
+$listener.Prefixes.Add($prefix)
+$env:AGENTHUB_LOG = $env:TNH_LOG
+
+$listener.Start()
+Write-Host " AgentHub listening on http://127.0.0.1:$Port/" -ForegroundColor Green
+Log "AgentHub listening on $prefix"
+
+while ($listener.IsListening) {
+  try {
+    $ctx = $listener.GetContext()
+    $path = $ctx.Request.Url.AbsolutePath.ToLower()
+    if ($path -eq "/" -or $path -eq "/health") {
+      Write-Json $ctx @{ ok = $true; service="AgentHub"; port=$Port }
+      continue
+    }
+    if ($path -eq "/tools" -or $path -eq "/tools.json") {
+      Write-Json $ctx $TOOLS
+      continue
+    }
+    if ($path -eq "/invoke") {
+      $body = Read-Body $ctx
+      $name = $body.name
+      $args = $body.arguments
+
+      switch ($name) {
+        "check_tokens" { $res = TH-CheckTokens }
+        "backup_vault" { $res = TH-BackupVault }
+        "daily_report" { $res = TH-DailyReport }
+        "offer_calc"   { $res = TH-Offer -m2 $args.m2 -faze $args.faze }
+        default        { $res = @{ ok=$false; error="Unknown tool: $name" } }
+      }
+      Write-Json $ctx $res
+      continue
+    }
+    Write-Json $ctx @{ ok=$false; error="Unknown endpoint" } 404
+  } catch {
+    try { Write-Json $ctx @{ ok=$false; error="$($_.Exception.Message)" } 500 } catch {}
+    Log "ERR: $($_.Exception.Message)"
+  }
+}
+
